@@ -17,13 +17,14 @@ MIN_DISK_MB="${MIN_DISK_MB:-5120}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-30}"
 HEALTH_INTERVAL_SEC="${HEALTH_INTERVAL_SEC:-1}"
 SOURCE_DIR="${SOURCE_DIR:-${DEFAULT_SOURCE_DIR}}"
-DEPLOY_TEST_MODE="${DEPLOY_TEST_MODE:-0}"
+MIGRATE_LEGACY=0
 
 usage() {
   cat <<EOF
 Usage: sudo bash scripts/deploy.sh [options]
 
 Options:
+  --migrate-legacy      Upgrade an unmarked release owned by the runtime user
   --source <dir>        Extracted release directory (default: ${DEFAULT_SOURCE_DIR})
   --install-root <dir>  Installation root (default: ${INSTALL_ROOT})
   --user <user>         Non-root runtime user (default: ${RUN_USER})
@@ -52,6 +53,10 @@ require_value() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --migrate-legacy)
+      MIGRATE_LEGACY=1
+      shift
+      ;;
     --source)
       require_value "$1" "${2:-}"
       SOURCE_DIR="$2"
@@ -256,8 +261,8 @@ PY
 validate_candidate_release_dir() {
   local current_link="$1"
   local releases_dir="$2"
-  local test_mode="$3"
-  python3 - "${current_link}" "${releases_dir}" "${test_mode}" <<'PY'
+  local legacy_uid="$3"
+  python3 - "${current_link}" "${releases_dir}" "${legacy_uid}" <<'PY'
 import os
 import pathlib
 import re
@@ -266,7 +271,7 @@ import sys
 
 current_link = pathlib.Path(sys.argv[1])
 releases_dir = pathlib.Path(sys.argv[2])
-test_mode = sys.argv[3] == "1"
+legacy_uid = sys.argv[3]
 
 if not current_link.is_symlink():
     print(f"{current_link} is not a symbolic link", file=sys.stderr)
@@ -302,12 +307,14 @@ if (cand_stat.st_mode & stat.S_IWOTH) != 0:
         file=sys.stderr,
     )
     sys.exit(1)
-if not test_mode and cand_stat.st_uid != 0:
-    print(
-        f"release directory {candidate_prev} is owned by uid {cand_stat.st_uid} (expected root uid 0)",
-        file=sys.stderr,
-    )
-    sys.exit(1)
+expected_uid = int(legacy_uid) if legacy_uid else os.geteuid()
+if cand_stat.st_uid != expected_uid:
+    sys.exit(f"Unexpected release owner {cand_stat.st_uid} for {candidate_prev}, expected {expected_uid}")
+if legacy_uid:
+    for parent in (releases_dir, releases_dir.parent):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            sys.exit(f"Unsafe legacy deployment parent: {parent}")
 
 cand_path = pathlib.Path(candidate_prev)
 prefix = candidate_prev.rstrip("/") + "/"
@@ -398,8 +405,7 @@ is_verified_marker_valid() {
   local expected_version="$2"
   local expected_root="$3"
   local expected_service="$4"
-  local test_mode="$5"
-  python3 - "${marker}" "${expected_version}" "${expected_root}" "${expected_service}" "${test_mode}" <<'PY'
+  python3 - "${marker}" "${expected_version}" "${expected_root}" "${expected_service}" <<'PY'
 import os
 import pathlib
 import stat
@@ -409,7 +415,6 @@ marker = pathlib.Path(sys.argv[1])
 expected_version = sys.argv[2]
 expected_root = sys.argv[3].rstrip("/")
 expected_service = sys.argv[4]
-test_mode = sys.argv[5] == "1"
 
 if not os.path.lexists(marker) or marker.is_symlink() or not marker.is_file():
     print(f"marker {marker} is not a regular file", file=sys.stderr)
@@ -419,7 +424,7 @@ mstat = os.lstat(marker)
 if (mstat.st_mode & stat.S_IWOTH) != 0:
     print(f"marker {marker} is world-writable", file=sys.stderr)
     sys.exit(1)
-if not test_mode and mstat.st_uid != 0:
+if mstat.st_uid != os.geteuid():
     print(f"marker {marker} is owned by uid {mstat.st_uid} (expected root uid 0)", file=sys.stderr)
     sys.exit(1)
 
@@ -465,7 +470,7 @@ PY
 validate_legacy_systemd_unit() {
   local service_path="$1"
   local install_root="$2"
-  python3 - "${service_path}" "${install_root}" <<'PY'
+  python3 - "${service_path}" "${install_root}" "${RUN_USER}" <<'PY'
 import os
 import pathlib
 import shlex
@@ -478,11 +483,15 @@ if not os.path.lexists(service_path) or service_path.is_symlink() or not service
     print(f"systemd unit {service_path} is missing or not a regular file", file=sys.stderr)
     sys.exit(1)
 
+if service_path.stat().st_uid != os.geteuid() or service_path.stat().st_mode & 0o022:
+    sys.exit(f"Unsafe systemd unit permissions: {service_path}")
+
 acceptable_roots = {install_root, os.path.realpath(install_root).rstrip("/")}
 expected_workdirs = {f"{r}/current" for r in acceptable_roots}
 expected_envfiles = {f"{r}/shared/.env" for r in acceptable_roots}
 expected_exec_prefixes = tuple(f"{r}/current/.venv/" for r in acceptable_roots)
 
+users: list[str] = []
 workdirs: list[str] = []
 envfiles: list[str] = []
 execstarts: list[str] = []
@@ -500,7 +509,9 @@ for raw_line in service_path.read_text(encoding="utf-8").splitlines():
     key, val = line.split("=", 1)
     key = key.strip()
     val = val.strip()
-    if key == "WorkingDirectory":
+    if key == "User":
+        users.append(val)
+    elif key == "WorkingDirectory":
         workdirs.append(val.strip("\"'").rstrip("/"))
     elif key == "EnvironmentFile":
         if val.startswith("-"):
@@ -510,6 +521,8 @@ for raw_line in service_path.read_text(encoding="utf-8").splitlines():
         if val:
             execstarts.append(val)
 
+if users != [sys.argv[3]]:
+    sys.exit(f"Unexpected runtime user in {service_path}")
 if not workdirs or any(w not in expected_workdirs for w in workdirs):
     print(
         f"systemd unit {service_path} WorkingDirectory {workdirs!r} does not point to {install_root}/current",
@@ -592,163 +605,51 @@ lock_down_release_permissions() {
 }
 
 probe_service_once() {
-  local base_url="$1"
-  local expected_version="${2:-}"
-  local check_version="${3:-true}"
+  python3 - "$1" "$2" <<'PY'
+import json, shutil, subprocess, sys, urllib.request
 
-  if command -v curl >/dev/null 2>&1; then
-    local health_json=""
-    if ! health_json="$(curl -fsS --max-time 3 "${base_url}/health" 2>/dev/null)"; then
-      echo "HTTP request to ${base_url}/health failed" >&2
-      return 1
-    fi
-    if ! python3 - "${health_json}" <<'PY'; then
-import json, sys
+base, expected = sys.argv[1:]
+curl = shutil.which("curl")
+
+def fetch(path):
+    url = base + path
+    if curl:
+        raw = subprocess.check_output([curl, "-fsS", "--max-time", "3", url])
+    else:
+        with urllib.request.urlopen(url, timeout=3) as response:
+            if response.status != 200:
+                sys.exit(f"{path} returned HTTP {response.status}")
+            raw = response.read()
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int or payload["code"] != 0:
+        sys.exit(f"{path} did not report success")
+    if not isinstance(payload.get("data"), dict):
+        sys.exit(f"{path} missing data object")
+    return payload["data"]
+
 try:
-    payload = json.loads(sys.argv[1])
-except Exception as exc:
-    print(f"/health response is not valid JSON: {exc}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(payload, dict):
-    print("/health JSON root is not an object", file=sys.stderr)
-    sys.exit(1)
-code = payload.get("code")
-if type(code) is not int or code != 0:
-    print(f"/health business code is {code!r} (expected 0)", file=sys.stderr)
-    sys.exit(1)
-data = payload.get("data")
-if not isinstance(data, dict) or data.get("status") != "healthy":
-    status_val = data.get("status") if isinstance(data, dict) else None
-    print(f"/health data.status is {status_val!r} (expected 'healthy')", file=sys.stderr)
-    sys.exit(1)
-if "model_loaded" in data and data.get("model_loaded") is not True:
-    print(f"/health data.model_loaded is {data.get('model_loaded')!r} (expected True)", file=sys.stderr)
-    sys.exit(1)
+    health = fetch("/health")
+    if health.get("status") != "healthy" or health.get("model_loaded", True) is not True:
+        sys.exit("Service is not ready")
+    if fetch("/version").get("version") != expected:
+        sys.exit(f"Expected service version {expected}")
+except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    sys.exit(f"Probe failed: {error}")
 PY
-      return 1
-    fi
-
-    if [ "${check_version}" != "true" ]; then
-      return 0
-    fi
-
-    local version_json=""
-    if ! version_json="$(curl -fsS --max-time 3 "${base_url}/version" 2>/dev/null)"; then
-      echo "HTTP request to ${base_url}/version failed" >&2
-      return 1
-    fi
-    if ! python3 - "${version_json}" "${expected_version}" <<'PY'; then
-import json, sys
-expected = sys.argv[2]
-try:
-    payload = json.loads(sys.argv[1])
-except Exception as exc:
-    print(f"/version response is not valid JSON: {exc}", file=sys.stderr)
-    sys.exit(1)
-if not isinstance(payload, dict):
-    print("/version JSON root is not an object", file=sys.stderr)
-    sys.exit(1)
-code = payload.get("code")
-if type(code) is not int or code != 0:
-    print(f"/version business code is {code!r} (expected 0)", file=sys.stderr)
-    sys.exit(1)
-data = payload.get("data")
-if not isinstance(data, dict):
-    print("/version data field is not an object", file=sys.stderr)
-    sys.exit(1)
-actual = data.get("version")
-if not isinstance(actual, str) or actual != expected:
-    print(f"/version reported {actual!r} (expected {expected!r})", file=sys.stderr)
-    sys.exit(1)
-PY
-      return 1
-    fi
-    return 0
-  else
-    python3 - "${base_url}" "${expected_version}" "${check_version}" <<'PY'
-import json, sys, urllib.request
-
-base_url, expected, check_version = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with urllib.request.urlopen(f"{base_url}/health", timeout=3) as resp:
-        if resp.status != 200:
-            print(f"/health returned HTTP {resp.status}", file=sys.stderr)
-            sys.exit(1)
-        hpayload = json.loads(resp.read().decode("utf-8"))
-except Exception as exc:
-    print(f"/health request or JSON parse failed: {exc}", file=sys.stderr)
-    sys.exit(1)
-
-if not isinstance(hpayload, dict) or type(hpayload.get("code")) is not int or hpayload.get("code") != 0:
-    print("/health JSON code != 0", file=sys.stderr)
-    sys.exit(1)
-hdata = hpayload.get("data")
-if not isinstance(hdata, dict) or hdata.get("status") != "healthy":
-    print("/health data.status != 'healthy'", file=sys.stderr)
-    sys.exit(1)
-if "model_loaded" in hdata and hdata.get("model_loaded") is not True:
-    print("/health data.model_loaded is not True", file=sys.stderr)
-    sys.exit(1)
-
-if check_version != "true":
-    sys.exit(0)
-
-try:
-    with urllib.request.urlopen(f"{base_url}/version", timeout=3) as resp:
-        if resp.status != 200:
-            print(f"/version returned HTTP {resp.status}", file=sys.stderr)
-            sys.exit(1)
-        vpayload = json.loads(resp.read().decode("utf-8"))
-except Exception as exc:
-    print(f"/version request or JSON parse failed: {exc}", file=sys.stderr)
-    sys.exit(1)
-
-if not isinstance(vpayload, dict) or type(vpayload.get("code")) is not int or vpayload.get("code") != 0:
-    print("/version JSON code != 0", file=sys.stderr)
-    sys.exit(1)
-vdata = vpayload.get("data")
-actual = vdata.get("version") if isinstance(vdata, dict) else None
-if not isinstance(actual, str) or actual != expected:
-    print(f"/version reported {actual!r} (expected {expected!r})", file=sys.stderr)
-    sys.exit(1)
-PY
-    return $?
-  fi
 }
 
 check_health() {
-  local base_url="$1"
-  local expected_version="${2:-}"
-  local check_version="${3:-true}"
-  local attempt=1
-
-  while [ "${attempt}" -le "${HEALTH_RETRIES}" ]; do
-    if probe_service_once "${base_url}" "${expected_version}" "${check_version}" >/dev/null 2>&1; then
+  local attempt=1 attempts="${3:-${HEALTH_RETRIES}}" diag=""
+  while [ "${attempt}" -le "${attempts}" ]; do
+    if diag="$(probe_service_once "$1" "$2" 2>&1)"; then
       return 0
     fi
-
-    if [ "${HEALTH_INTERVAL_SEC}" != "0" ]; then
+    if [ "${attempt}" -lt "${attempts}" ] && [ "${HEALTH_INTERVAL_SEC}" != "0" ]; then
       sleep "${HEALTH_INTERVAL_SEC}"
     fi
     attempt=$((attempt + 1))
   done
-  return 1
-}
-
-probe_legacy_runtime() {
-  local base_url="$1"
-  local expected_version="$2"
-  local diag=""
-  if diag="$(probe_service_once "${base_url}" "${expected_version}" "true" 2>&1)"; then
-    return 0
-  fi
-  if [ "${HEALTH_INTERVAL_SEC}" != "0" ]; then
-    sleep 1
-  fi
-  if diag="$(probe_service_once "${base_url}" "${expected_version}" "true" 2>&1)"; then
-    return 0
-  fi
-  printf '%s' "${diag}" >&2
+  echo "${diag}" >&2
   return 1
 }
 
@@ -841,7 +742,7 @@ rollback() {
     fi
 
     if [ "${rollback_ok}" = "1" ]; then
-      if ! check_health "${probe_url}" "${prev_version}" "true"; then
+      if ! check_health "${probe_url}" "${prev_version}"; then
         rollback_ok=0
         rollback_errors="${rollback_errors} health_or_version_check_failed(expected=${prev_version});"
       fi
@@ -959,6 +860,16 @@ if [ -e "${CURRENT_LINK}" ] && [ ! -L "${CURRENT_LINK}" ]; then
   die "Abnormal historical installation: ${CURRENT_LINK} exists and is not a symbolic link. Aborting without modifying existing service."
 fi
 
+LEGACY_UID=""
+if [ "${MIGRATE_LEGACY}" = "1" ]; then
+  [ -L "${CURRENT_LINK}" ] || die "Migration requires a current release."
+  LEGACY_UID="$(id -u "${RUN_USER}")" || die "Unknown runtime user: ${RUN_USER}"
+  [ -n "${LEGACY_UID}" ] || die "Missing legacy owner."
+  case "$(resolve_realpath "${SOURCE_DIR}")/" in
+    "$(resolve_realpath "${INSTALL_ROOT}")/"*) die "Use a trusted release outside the installation directory." ;;
+  esac
+fi
+
 if [ ! -L "${CURRENT_LINK}" ]; then
   if [ -e "${VERIFIED_STATE_FILE}" ]; then
     die "Corrupted deployment state: ${VERIFIED_STATE_FILE} exists while ${CURRENT_LINK} symlink is missing. Aborting without modifying existing service."
@@ -966,7 +877,7 @@ if [ ! -L "${CURRENT_LINK}" ]; then
   log "No previous active release detected (deploy_type=first_install)."
 else
   CANDIDATE_INFO=""
-  if ! CANDIDATE_INFO="$(validate_candidate_release_dir "${CURRENT_LINK}" "${RELEASES_DIR}" "${DEPLOY_TEST_MODE}" 2>&1)"; then
+  if ! CANDIDATE_INFO="$(validate_candidate_release_dir "${CURRENT_LINK}" "${RELEASES_DIR}" "${LEGACY_UID}" 2>&1)"; then
     die "Unsafe or corrupted existing installation at ${CURRENT_LINK}: ${CANDIDATE_INFO}. Aborting without modifying existing service."
   fi
   CANDIDATE_PREV="$(printf '%s\n' "${CANDIDATE_INFO}" | sed -n '1p')"
@@ -974,19 +885,11 @@ else
   CANDIDATE_MARKER="${CANDIDATE_PREV}/${VERIFIED_MARKER_NAME}"
 
   if [ -e "${CANDIDATE_MARKER}" ] || [ -L "${CANDIDATE_MARKER}" ]; then
+    [ "${MIGRATE_LEGACY}" = "0" ] || die "Migration requires an unmarked release."
     MARKER_ERR=""
-    if ! MARKER_ERR="$(is_verified_marker_valid "${CANDIDATE_MARKER}" "${CANDIDATE_VERSION}" "${INSTALL_ROOT}" "${SERVICE_NAME}" "${DEPLOY_TEST_MODE}" 2>&1)"; then
+    if ! MARKER_ERR="$(is_verified_marker_valid "${CANDIDATE_MARKER}" "${CANDIDATE_VERSION}" "${INSTALL_ROOT}" "${SERVICE_NAME}" 2>&1)"; then
       die "Invalid verification marker on active release ${CANDIDATE_PREV}: ${MARKER_ERR}. Aborting without modifying existing service."
     fi
-    HAS_VERIFIED_PREV=1
-    PREV_TARGET="${CANDIDATE_PREV}"
-    PREV_VERSION="${CANDIDATE_VERSION}"
-    if [ "${PREV_VERSION}" = "${VERSION}" ]; then
-      DEPLOY_TYPE="redeploy"
-    else
-      DEPLOY_TYPE="upgrade"
-    fi
-    log "Verified previous active release: ${PREV_TARGET} (version=${PREV_VERSION}, deploy_type=${DEPLOY_TYPE})"
   else
     log "Existing release ${CANDIDATE_PREV} (version=${CANDIDATE_VERSION}) lacks ${VERIFIED_MARKER_NAME}; running legacy runtime verification..."
     UNIT_ERR=""
@@ -998,21 +901,25 @@ else
     fi
     LEGACY_PROBE_URL="$(compute_probe_url)"
     LEGACY_PROBE_ERR=""
-    if ! LEGACY_PROBE_ERR="$(probe_legacy_runtime "${LEGACY_PROBE_URL}" "${CANDIDATE_VERSION}" 2>&1)"; then
+    if ! LEGACY_PROBE_ERR="$(check_health "${LEGACY_PROBE_URL}" "${CANDIDATE_VERSION}" 2 2>&1)"; then
       die "Unmarked legacy deployment at ${CANDIDATE_PREV} failed runtime check at ${LEGACY_PROBE_URL} (${LEGACY_PROBE_ERR}). Aborting without modifying existing service."
     fi
 
-    HAS_VERIFIED_PREV=1
-    NEEDS_LEGACY_MIGRATION=1
-    PREV_TARGET="${CANDIDATE_PREV}"
-    PREV_VERSION="${CANDIDATE_VERSION}"
-    if [ "${PREV_VERSION}" = "${VERSION}" ]; then
-      DEPLOY_TYPE="redeploy"
-    else
-      DEPLOY_TYPE="upgrade"
+    # Never write markers or change permissions inside a runtime-owned tree.
+    if [ "${MIGRATE_LEGACY}" = "0" ]; then
+      NEEDS_LEGACY_MIGRATION=1
     fi
-    log "Legacy runtime verification passed for ${PREV_TARGET} (version=${PREV_VERSION}, deploy_type=${DEPLOY_TYPE})."
   fi
+
+  HAS_VERIFIED_PREV=1
+  PREV_TARGET="${CANDIDATE_PREV}"
+  PREV_VERSION="${CANDIDATE_VERSION}"
+  if [ "${PREV_VERSION}" = "${VERSION}" ]; then
+    DEPLOY_TYPE="redeploy"
+  else
+    DEPLOY_TYPE="upgrade"
+  fi
+  log "Verified previous active release: ${PREV_TARGET} (version=${PREV_VERSION}, deploy_type=${DEPLOY_TYPE})"
 
   if [ -f "${SERVICE_PATH}" ] && systemctl is-enabled --quiet "${SERVICE_NAME}" >/dev/null 2>&1; then
     PREV_WAS_ENABLED=1
@@ -1183,12 +1090,15 @@ chmod 0644 "${SERVICE_PATH}"
 log "Switching ${CURRENT_LINK} -> ${TARGET_RELEASE_DIR} (deploy_type=${DEPLOY_TYPE})"
 switch_current "${TARGET_RELEASE_DIR}"
 
-if ! systemctl daemon-reload || ! systemctl enable "${SERVICE_NAME}" || ! systemctl restart "${SERVICE_NAME}"; then
+# Only first installs opt in to autostart. Preserve the existing policy on upgrade.
+if ! systemctl daemon-reload ||
+   { [ "${HAS_VERIFIED_PREV}" = "0" ] && ! systemctl enable "${SERVICE_NAME}"; } ||
+   ! systemctl restart "${SERVICE_NAME}"; then
   rollback "${HAS_VERIFIED_PREV}" "${PREV_TARGET}" "${PREV_VERSION}" "${SERVICE_BACKUP}" "${PROBE_URL}" "${PREV_WAS_ENABLED}"
 fi
 
 log "Probing ${PROBE_URL}/health and ${PROBE_URL}/version (expect ${VERSION})"
-if ! check_health "${PROBE_URL}" "${VERSION}" "true"; then
+if ! check_health "${PROBE_URL}" "${VERSION}"; then
   rollback "${HAS_VERIFIED_PREV}" "${PREV_TARGET}" "${PREV_VERSION}" "${SERVICE_BACKUP}" "${PROBE_URL}" "${PREV_WAS_ENABLED}"
 fi
 

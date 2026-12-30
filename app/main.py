@@ -317,7 +317,6 @@ def create_app(
         current_engine: OCREngine = request.app.state.engine
         deadline = start_time + current_settings.REQUEST_TIMEOUT
         engine_entered = False
-        request_succeeded = False
         data = bytearray()
 
         try:
@@ -374,8 +373,6 @@ def create_app(
                     message = await request.receive()
                     if message.get("type") == "http.disconnect":
                         disconnect_event.set()
-                except asyncio.CancelledError:
-                    raise
                 except Exception:
                     return
 
@@ -394,7 +391,6 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await watcher_task
 
-            request_succeeded = True
             elapsed_ms = int((time.monotonic() - start_time) * 1000)
             request.state.ocr_code = ErrorCode.OK
             return OCRResponse(
@@ -414,7 +410,7 @@ def create_app(
                 request_id=getattr(request.state, "request_id", None),
             )
         finally:
-            if not request_succeeded and not engine_entered:
+            if not engine_entered:
                 elapsed_ms_float = (time.monotonic() - start_time) * 1000
                 current_engine.record_request(success=False, elapsed_ms=elapsed_ms_float)
 

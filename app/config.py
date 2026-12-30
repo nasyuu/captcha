@@ -1,6 +1,5 @@
 """应用配置与启动校验模块。"""
 
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -40,9 +39,3 @@ class Settings(BaseSettings):
 def load_settings(env_file: str | Path | None = ".env") -> Settings:
     """加载并校验配置，可传入临时 .env 路径用于测试。"""
     return Settings(_env_file=env_file)  # type: ignore[call-arg]
-
-
-@lru_cache(maxsize=1)
-def get_settings() -> Settings:
-    """返回缓存的默认配置实例。"""
-    return load_settings()

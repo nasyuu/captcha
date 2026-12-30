@@ -179,7 +179,6 @@ class _Waiter:
     loop: asyncio.AbstractEventLoop
     event: asyncio.Event
     granted: bool = False
-    cancelled: bool = False
 
 
 class OCREngine:
@@ -328,8 +327,6 @@ class OCREngine:
         while self._waiters:
             waiter = self._waiters.popleft()
             self._pending_requests = max(0, self._pending_requests - 1)
-            if waiter.cancelled:
-                continue
             waiter.granted = True
             try:
                 waiter.loop.call_soon_threadsafe(waiter.event.set)
@@ -408,37 +405,26 @@ class OCREngine:
         req_start = time.monotonic() if start_time is None else start_time
         loop = asyncio.get_running_loop()
         waiter: _Waiter | None = None
-        recorded = False
-        has_permit = False
+        success = False
+        direct_permit = False
         worker_submitted = False
-
-        def _record_once(success: bool) -> None:
-            nonlocal recorded
-            if not recorded:
-                recorded = True
-                self._record_result(
-                    success=success,
-                    elapsed_ms=(time.monotonic() - req_start) * 1000,
-                )
 
         try:
             if disconnect_event is not None and disconnect_event.is_set():
-                _record_once(False)
                 raise ClientDisconnect()
 
-            early_error: OCRError | None = None
             with self._state_lock:
                 if not self._model_loaded or self._executor is None:
-                    early_error = OCRError(
+                    raise OCRError(
                         code=2002,
                         message="OCR model is not available",
                         status_code=503,
                     )
                 elif self._active_requests == 0 and self._pending_requests == 0:
                     self._active_requests = 1
-                    has_permit = True
+                    direct_permit = True
                 elif self._pending_requests >= self._max_pending_requests:
-                    early_error = OCRError(
+                    raise OCRError(
                         code=2001,
                         message="Service is busy, pending queue is full",
                         status_code=503,
@@ -447,10 +433,6 @@ class OCREngine:
                     self._pending_requests += 1
                     waiter = _Waiter(loop=loop, event=asyncio.Event())
                     self._waiters.append(waiter)
-
-            if early_error is not None:
-                _record_once(False)
-                raise early_error
 
             if waiter is not None:
                 remaining = self._request_timeout - (time.monotonic() - req_start)
@@ -467,10 +449,6 @@ class OCREngine:
                             timeout=remaining,
                             return_when=asyncio.FIRST_COMPLETED,
                         )
-                    except BaseException:
-                        self._cancel_waiter(waiter)
-                        _record_once(False)
-                        raise
                     finally:
                         for aux_task in wait_tasks:
                             if not aux_task.done():
@@ -478,58 +456,32 @@ class OCREngine:
                         await asyncio.gather(*wait_tasks, return_exceptions=True)
 
                 if disconnect_event is not None and disconnect_event.is_set():
-                    self._cancel_waiter(waiter)
-                    _record_once(False)
                     raise ClientDisconnect()
                 if not done:
-                    self._cancel_waiter(waiter)
-                    _record_once(False)
                     raise OCRError(code=2003, message="Request timed out", status_code=503)
                 if not waiter.granted:
-                    self._cancel_waiter(waiter)
-                    _record_once(False)
                     raise OCRError(
                         code=2002,
                         message="OCR model is not available",
                         status_code=503,
                     )
-                has_permit = True
-
-            if disconnect_event is not None and disconnect_event.is_set():
-                self._release_active()
-                has_permit = False
-                _record_once(False)
-                raise ClientDisconnect()
 
             remaining = self._request_timeout - (time.monotonic() - req_start)
             if remaining <= 0:
-                self._release_active()
-                has_permit = False
-                _record_once(False)
                 raise OCRError(code=2003, message="Request timed out", status_code=503)
 
             with self._state_lock:
                 model_loaded = self._model_loaded
                 executor = self._executor
             if not model_loaded or executor is None:
-                self._release_active()
-                has_permit = False
-                _record_once(False)
                 raise OCRError(
                     code=2002,
                     message="OCR model is not available",
                     status_code=503,
                 )
 
-            try:
-                concurrent_future = executor.submit(self._run_sync, data, allow_multiline)
-            except BaseException:
-                self._release_active()
-                has_permit = False
-                _record_once(False)
-                raise
+            concurrent_future = executor.submit(self._run_sync, data, allow_multiline)
             worker_submitted = True
-            has_permit = False
             future = asyncio.wrap_future(concurrent_future, loop=loop)
 
             exec_waitables: list[asyncio.Future[Any]] = [future]
@@ -545,7 +497,6 @@ class OCREngine:
                 )
             except BaseException:
                 future.add_done_callback(_consume_future_exception)
-                _record_once(False)
                 raise
             finally:
                 if disc_exec_task is not None and not disc_exec_task.done():
@@ -554,26 +505,24 @@ class OCREngine:
 
             if future.done():
                 result = future.result()
-                _record_once(True)
+                success = True
                 return result
 
             future.add_done_callback(_consume_future_exception)
-            _record_once(False)
             if disconnect_event is not None and disconnect_event.is_set():
                 raise ClientDisconnect()
             raise OCRError(code=2003, message="Request timed out", status_code=503)
         finally:
-            if has_permit and not worker_submitted:
-                self._release_active()
-                has_permit = False
-            if not recorded:
-                _record_once(False)
+            # 提交成功后仅由工作线程释放。排队者可能在清理监听任务时刚获许可。
+            if not worker_submitted:
+                if waiter is not None:
+                    self._cancel_waiter(waiter)
+                elif direct_permit:
+                    self._release_active()
+            self._record_result(success=success, elapsed_ms=(time.monotonic() - req_start) * 1000)
 
     def _cancel_waiter(self, waiter: _Waiter) -> None:
         with self._state_lock:
-            if waiter.cancelled:
-                return
-            waiter.cancelled = True
             if waiter.granted:
                 waiter.granted = False
                 self._release_active_locked()

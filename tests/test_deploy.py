@@ -13,6 +13,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "deploy.sh"
 SERVICE_TEMPLATE = REPO_ROOT / "scripts" / "captcha.service"
@@ -184,7 +186,6 @@ def _run_deploy(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
-    env["DEPLOY_TEST_MODE"] = "1"
     env["HEALTH_RETRIES"] = "2"
     env["HEALTH_INTERVAL_SEC"] = "0"
     if extra_env:
@@ -1375,8 +1376,10 @@ def test_custom_install_root_service_user_group_legacy_migration_and_rollback(
     assert "APP_PORT=18080" in (custom_root / "shared" / ".env").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("autostart", [True, False])
 def test_shared_env_and_systemd_autostart_preserved_after_failed_upgrade_rollback(
     tmp_path: Path,
+    autostart: bool,
 ) -> None:
     """Test 9: Existing shared/.env and systemd enabled state are preserved after rollback."""
     src_v1 = _create_source_release(tmp_path / "src-v1", "0.1.0")
@@ -1451,7 +1454,10 @@ exit 0
         service_path.read_text(encoding="utf-8") + f"\n{sentinel}\n",
         encoding="utf-8",
     )
-    enabled_flag.write_text(service_path.read_text(encoding="utf-8"), encoding="utf-8")
+    if autostart:
+        enabled_flag.write_text(service_path.read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        enabled_flag.unlink()
 
     env_file = install_root / "shared" / ".env"
     custom_env = (
@@ -1480,6 +1486,50 @@ exit 0
     # Both shared/.env and enabled link matching restored unit must still be intact and active
     assert env_file.read_text(encoding="utf-8") == custom_env
     assert active_flag.is_file()
-    assert enabled_flag.is_file()
-    assert enabled_flag.read_text(encoding="utf-8") == service_path.read_text(encoding="utf-8")
+    assert enabled_flag.is_file() is autostart
+    if autostart:
+        assert enabled_flag.read_bytes() == service_path.read_bytes()
     assert sentinel in service_path.read_text(encoding="utf-8")
+
+
+def test_migrate_service_owned_release_without_adopting_its_files(tmp_path: Path) -> None:
+    """仅迁移已核验的运行账户旧版，从可信发布包重建并保留旧环境。"""
+    old = _create_source_release(tmp_path / "old", "0.1.0")
+    new = _create_source_release(tmp_path / "new", "0.2.0")
+    root = tmp_path / "opt"
+    unit = tmp_path / "systemd" / "captcha.service"
+    args = ["--install-root", str(root), "--service-path", str(unit)]
+    fake, log = _setup_fake_bin(tmp_path)
+    assert _run_deploy(fake, ["--source", str(old), *args]).returncode == 0
+    _strip_verification_markers_as_legacy(root)
+    previous = (root / "current").resolve()
+    migrate = ["--migrate-legacy", "--source", str(new), *args]
+
+    def set_runtime_uid(uid: int) -> None:
+        _write_executable(
+            fake / "id", f'#!/bin/sh\nif [ "$#" = 1 ]; then echo 0; else echo {uid}; fi\n'
+        )
+
+    # 现有目录不属于指定的运行用户，拒绝升级。
+    set_runtime_uid(os.getuid() + 1)
+    result = _run_deploy(fake, migrate)
+    assert result.returncode != 0
+    assert "owner" in result.stderr
+    assert (root / "current").resolve() == previous
+
+    set_runtime_uid(os.getuid())
+    log.write_text("")
+    _write_executable(
+        fake / "curl", _make_current_aware_curl_script(root, fail_target_pattern="/0.2.0")
+    )
+    failed = _run_deploy(fake, migrate)
+    assert failed.returncode != 0
+    assert "已成功回滚" in failed.stderr
+    assert (root / "current").resolve() == previous
+    _write_executable(fake / "curl", _make_current_aware_curl_script(root))
+    success = _run_deploy(fake, migrate)
+    assert success.returncode == 0, success.stderr
+    assert (root / "current/.deploy-verified").is_file()
+    assert (previous / ".venv/bin/uvicorn").is_file()
+    assert not (previous / ".deploy-verified").exists()
+    assert not any(str(previous) in c for c in _read_calls(log) if c.startswith("chown "))

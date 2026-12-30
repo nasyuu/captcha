@@ -2,7 +2,7 @@
 
 面向内部项目的本地单行英文/数字图片文字识别服务。FastAPI 接收图片文件的原始字节，RapidOCR 通过 ONNX Runtime 在 CPU 上推理。模型与 Swagger UI 均随项目本地提供，运行时无需访问外部网络。
 
-**0.1.0 应用代码、测试页、离线文档与发布脚本已就绪。** 阶段进度与未验证项见[分阶段开发计划](docs/development.md)，设计基线见[架构与验收标准](docs/architecture.md)。
+**0.1.0 应用代码、测试页、离线文档与发布脚本已就绪。** 阶段进度与未验证项见[开发与验收进度](docs/development.md)，设计基线见[架构与验收标准](docs/architecture.md)。
 
 | 接口 / 路径 | 说明 |
 |---|---|
@@ -25,10 +25,10 @@ make dev
 
 ```sh
 uv sync --locked
-uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --limit-concurrency 32
+uv run --locked python -m app.main
 ```
 
-也可直接通过 `uv run --locked python -m app.main` 启动，监听参数读取 `.env` 或进程环境变量（`APP_HOST`、`APP_PORT`、`LOG_LEVEL`）。配置模板见 [.env.example](.env.example)。
+启动参数读取 `.env` 或进程环境变量（`APP_HOST`、`APP_PORT`、`LOG_LEVEL`）。配置模板见 [.env.example](.env.example)。
 
 ## 调用示例
 
@@ -74,7 +74,7 @@ curl -sS -i -H 'Content-Type: application/octet-stream' \
 | 422 | 1006 | 多行布局（不支持拼接） |
 | 503 | 2001 | 等待队列已满 |
 | 503 | 2002 | 模型不可用 |
-| 503 | 2003 | 请求排队或执行超时 |
+| 503 | 2003 | 上传、排队或执行超时 |
 | 500 | 3001 | 引擎执行异常 |
 | 500 | 9999 | 未知内部异常 |
 
@@ -141,9 +141,19 @@ export BENCH_URL="http://127.0.0.1:8000"
 
 ## Linux 部署与回滚
 
-1. 在开发机执行 `make build`，生成 `dist/captcha-0.1.0.tar.gz`。
-2. 上传至目标 Linux 服务器（首选 Ubuntu 24.04 LTS）解压，执行 `sudo bash scripts/deploy.sh`。
-3. 部署过程保留 `/opt/captcha/shared/.env`，使用独立版本目录与 `.venv`，探活 `/health` 和 `/version` 失败时自动回滚至上一可用版本。
-4. 常用运维命令：`systemctl status captcha`、`journalctl -u captcha -f`、`sudo systemctl restart captcha`。
+目标环境为 Ubuntu 24.04 LTS x86_64。准备 Python 3、curl、systemd 和 OpenCV 所需的 libGL、GLib。首次安装依赖需要联网。服务无鉴权，默认仅监听回环地址，开放内网访问时请限制来源。
 
-服务无鉴权，请仅绑定内网 IP 并限制来源。压测脚本 `scripts/benchmark.py` 未打入精简生产包，需从源码仓库单独上传执行。详见[发布报告](docs/release-report.md)、[测试报告](docs/qa-report.md)、[前端报告](docs/ui-report.md)和[审查报告](docs/review-report.md)。
+1. 在开发机运行 `make build`，将 `dist/captcha-0.1.0.tar.gz` 上传到目标主机。在安装目录之外、运行账户不可写的新目录中解压，核对发布包摘要。
+2. 进入解压后的 `captcha-0.1.0` 目录，执行 `sudo bash scripts/deploy.sh`。首次部署创建运行账户、初始化 `/opt/captcha/shared/.env` 并启用开机自启。后续升级保留配置和自启策略。
+3. 脚本在独立版本目录安装生产依赖，切换 `current` 并重启，检查 `/health` 和 `/version`。升级失败时恢复旧链接及服务单元，清除启动限流后重启并复验旧版本。部署失败时命令返回非零，查看输出确认回滚结果。
+4. 配置变更后执行 `sudo systemctl restart captcha`。用 `systemctl status captcha`、`systemctl is-enabled captcha` 和 `journalctl -u captcha -n 100` 核对运行状态、自启策略及日志。
+
+### 首次迁移历史版本
+
+如果当前版本目录由 root 持有，使用常规部署命令。若历史版本由服务运行账户持有且没有 `.deploy-verified` 标记，从新发布包的解压目录执行以下一次性迁移命令。
+
+```sh
+sudo bash scripts/deploy.sh --migrate-legacy
+```
+
+自定义部署需沿用原有 `--install-root`、`--service-name`、`--user` 和 `--group`。脚本核对目录归属、服务单元、运行状态、健康和版本。校验失败时停止部署，先排查实际服务和目录权限。迁移使用新发布包重建环境，保留旧目录用于回滚，不在运行账户持有的旧目录中写标记或改变权限。迁移成功后恢复使用常规部署命令。

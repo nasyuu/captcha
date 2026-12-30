@@ -3,7 +3,7 @@
 import asyncio
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
@@ -789,3 +789,48 @@ def test_pre_submit_expired_budget_and_queued_task_cancel_release_permit() -> No
     assert stats["total_requests"] == 3
     assert stats["success_requests"] == 1
     assert stats["failed_requests"] == 2
+
+
+def test_cancellation_during_waiter_cleanup_returns_granted_permit() -> None:
+    """许可已移交，清理断连监听时被取消，后续请求仍能执行。"""
+    release = threading.Event()
+    started = threading.Event()
+    watching = asyncio.Event()
+
+    def backend(_img: Any) -> tuple[Any, None]:
+        started.set()
+        release.wait(2)
+        return [], None
+
+    engine = OCREngine(ocr_backend=backend, request_timeout=1)
+    image = make_image_bytes(size=(80, 40))
+
+    async def scenario() -> None:
+        class CancelOnCleanup(asyncio.Event):
+            async def wait(self) -> Literal[True]:
+                watching.set()
+                try:
+                    return await super().wait()
+                finally:
+                    queued.cancel()
+
+        first = asyncio.create_task(engine.recognize(image))
+        assert await asyncio.to_thread(started.wait, 1)
+        queued = asyncio.create_task(engine.recognize(image, disconnect_event=CancelOnCleanup()))
+        await asyncio.wait_for(watching.wait(), 1)
+        release.set()
+        await first
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert engine.stats()["active_requests"] == 0
+        assert engine.stats()["pending_requests"] == 0
+        await engine.recognize(image)
+        assert engine.stats()["success_requests"] == 2
+        assert engine.stats()["failed_requests"] == 1
+
+    engine.load()
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        engine.close()

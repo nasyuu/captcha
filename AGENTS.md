@@ -1,6 +1,6 @@
 # 开发协作约定
 
-当前原型入口是 `main.py`。先用 [README](README.md) 核对实际可用命令。目标结构和验收标准见 [0.1.0 设计](docs/architecture.md)。按[分阶段开发计划](docs/development.md)确认当前阶段和验收项，按任务范围实施，文档任务只修改文档。
+当前服务入口是 `app/main.py`。先用 [README](README.md) 核对实际可用命令。目标结构和验收标准见 [0.1.0 设计](docs/architecture.md)。按[开发与验收进度](docs/development.md)确认当前阶段和验收项，按任务范围实施，文档任务只修改文档。
 
 ## 工作方式
 
