@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>Captcha OCR · 本地测试页</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">OCR</div>
+        <div class="brand-text">
+          <h1>验证码识别测试页</h1>
+          <p class="subtitle">单行英数字 · 离线本地推理 · 原始字节直传</p>
+        </div>
+      </div>
+
+      <div class="header-status" aria-label="服务状态">
+        <span id="healthBadge" class="status-pill status-loading" title="正在检查服务状态">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="healthText">检查中…</span>
+        </span>
+        <span id="versionBadge" class="meta-pill" title="服务版本信息">版本：--</span>
+        <a id="docsLink" class="docs-link" href="/docs" target="_blank" rel="noopener noreferrer">
+          离线接口文档
+        </a>
+        <span id="docsDisabledHint" class="meta-pill muted" hidden>文档未启用</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div class="workspace-grid">
+      <!-- 左侧：图片输入与预览 -->
+      <section class="panel" aria-labelledby="inputPanelTitle">
+        <div class="panel-header">
+          <h2 id="inputPanelTitle">图片输入与预览</h2>
+          <span class="panel-hint">支持点击选择、拖拽或 Ctrl+V / ⌘V 粘贴</span>
+        </div>
+
+        <div
+          id="dropZone"
+          class="drop-zone"
+          tabindex="0"
+          role="button"
+          aria-label="选择、拖入或粘贴图片"
+        >
+          <input
+            id="fileInput"
+            class="sr-only"
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
+          >
+
+          <div id="emptyPrompt" class="empty-prompt">
+            <div class="upload-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+            </div>
+            <p class="prompt-title">点击此处选择图片，或将图片拖拽到这里</p>
+            <p class="prompt-desc">支持 PNG、JPEG、WebP、BMP、静态 GIF（默认上限 4 MB、400 万像素）</p>
+            <p class="prompt-desc">也可以直接按 <strong>Ctrl + V</strong> / <strong>⌘ + V</strong> 粘贴剪贴板图片</p>
+          </div>
+
+          <div id="previewContainer" class="preview-container" hidden>
+            <div class="preview-frame">
+              <img id="previewImage" alt="待识别图片预览">
+            </div>
+            <dl class="file-meta">
+              <div class="meta-row">
+                <dt>文件名</dt>
+                <dd id="metaName">--</dd>
+              </div>
+              <div class="meta-row">
+                <dt>格式</dt>
+                <dd id="metaType">--</dd>
+              </div>
+              <div class="meta-row">
+                <dt>大小</dt>
+                <dd id="metaSize">--</dd>
+              </div>
+              <div class="meta-row">
+                <dt>尺寸</dt>
+                <dd id="metaDimensions">--</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+
+        <p id="inputNotice" class="inline-notice" role="status" hidden></p>
+
+        <div class="action-bar">
+          <button id="selectBtn" type="button" class="btn btn-secondary">选择图片</button>
+          <button id="clearBtn" type="button" class="btn btn-ghost" disabled>清空</button>
+          <button id="submitBtn" type="button" class="btn btn-primary" disabled>
+            <span id="submitSpinner" class="spinner" aria-hidden="true" hidden></span>
+            <span id="submitText">开始识别</span>
+          </button>
+        </div>
+
+        <p class="tech-note">
+          请求方式：同源 <code>POST /api/v1/ocr</code>，直接发送原始图片字节（不使用 FormData 或 Base64）。
+        </p>
+      </section>
+
+      <!-- 右侧：识别结果与指标 -->
+      <section class="panel" aria-labelledby="resultPanelTitle">
+        <div class="panel-header">
+          <h2 id="resultPanelTitle">识别结果</h2>
+          <span id="requestIdBadge" class="request-id" hidden></span>
+        </div>
+
+        <!-- 初始引导态 -->
+        <div id="resultIdle" class="state-box state-idle">
+          <p class="state-title">等待提交图片</p>
+          <p class="state-desc">在左侧选择、拖入或粘贴一张单行图片后，点击「开始识别」。</p>
+        </div>
+
+        <!-- 识别中 -->
+        <div id="resultLoading" class="state-box state-loading" hidden>
+          <span class="spinner spinner-lg" aria-hidden="true"></span>
+          <p class="state-title">正在识别…</p>
+          <p class="state-desc">正在上传原始图片字节并等待服务端推理结果。</p>
+        </div>
+
+        <!-- 成功（含空结果友好提示） -->
+        <div id="resultSuccess" class="result-content" hidden>
+          <div class="result-text-header">
+            <span class="section-label">识别文字</span>
+            <div class="copy-group">
+              <span id="copyFeedback" class="copy-feedback" role="status" hidden></span>
+              <button id="copyBtn" type="button" class="btn btn-secondary btn-sm" disabled>
+                复制结果
+              </button>
+            </div>
+          </div>
+
+          <div id="ocrTextBox" class="ocr-text-box" aria-live="polite">
+            <pre id="ocrTextValue" class="ocr-text-value"></pre>
+          </div>
+
+          <p id="emptyResultNotice" class="empty-result-notice" hidden>
+            未检测到文字。服务端已正常完成推理（HTTP 200，业务码 0），请确认图片清晰度或是否为单行有效文字。
+          </p>
+
+          <dl class="metrics-grid">
+            <div class="metric-card">
+              <dt>模型置信度</dt>
+              <dd id="metricConfidence">--</dd>
+            </div>
+            <div class="metric-card">
+              <dt>服务端耗时</dt>
+              <dd id="metricServerMs">--</dd>
+            </div>
+            <div class="metric-card">
+              <dt>客户端往返</dt>
+              <dd id="metricClientMs">--</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- 错误态 -->
+        <div id="resultError" class="state-box state-error" role="alert" hidden>
+          <p id="errorTitle" class="error-title">识别失败</p>
+          <p id="errorHint" class="error-hint"></p>
+          <dl class="error-details">
+            <div>
+              <dt>HTTP 状态</dt>
+              <dd id="errorHttpStatus">--</dd>
+            </div>
+            <div>
+              <dt>业务错误码</dt>
+              <dd id="errorCode">--</dd>
+            </div>
+            <div>
+              <dt>原始消息</dt>
+              <dd id="errorMessage">--</dd>
+            </div>
+            <div>
+              <dt>客户端往返</dt>
+              <dd id="errorClientMs">--</dd>
+            </div>
+          </dl>
+          <p class="error-retry-tip">你可以直接重新点击「开始识别」重试，或更换一张图片。</p>
+        </div>
+
+        <!-- 完整 JSON 折叠查看 -->
+        <details id="jsonDetails" class="json-details" hidden>
+          <summary>查看完整 JSON 响应</summary>
+          <pre id="jsonOutput" class="json-output"></pre>
+        </details>
+      </section>
+    </div>
+
+    <section class="service-info-bar" aria-label="运行时信息">
+      <div class="info-item">
+        <span class="info-label">模型状态</span>
+        <span id="infoModelLoaded" class="info-value">--</span>
+      </div>
+      <div class="info-item">
+        <span class="info-label">引擎</span>
+        <span id="infoEngine" class="info-value">--</span>
+      </div>
+      <div class="info-item">
+        <span class="info-label">模型版本</span>
+        <span id="infoModelVersion" class="info-value">--</span>
+      </div>
+      <div class="info-item">
+        <span class="info-label">推理运行时</span>
+        <span id="infoRuntime" class="info-value">--</span>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <span>Captcha OCR Service · 所有静态资源均从本地加载，无外部网络请求</span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
